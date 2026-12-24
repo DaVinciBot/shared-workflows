@@ -8,29 +8,11 @@ on:
         required: false
         type: boolean
         default: false
-      ref:
-        description: >-
-          Full commit SHA to build instead of the commit of the triggering event. Required when the caller runs on
-          workflow_run (pass github.event.workflow_run.head_sha): that event runs on the default branch, so neither the
-          checkout nor the tags would match the commit the CI validated. Also sets the sha-<commit> tag and the
-          org.opencontainers.image.revision label.
-        required: false
-        type: string
-        default: ''
-      branch:
-        description: >-
-          Branch tag to publish alongside sha-<commit> when ref is set (pass github.event.workflow_run.head_branch).
-          Characters a Docker tag cannot hold are replaced by '-'. Ignored when ref is empty: the branch tag then comes
-          from the triggering push.
-        required: false
-        type: string
-        default: ''
       ignore_paths:
         description: >-
           Newline-separated globs of files that never need a new image. On a pull_request or a branch push, when every
           changed file matches one of them, the job still runs and reports success, but the build, the scans and the
-          publication are skipped. Empty disables the filter. Not applied with ref (workflow_run): the range of the
-          original push is unknown there, so the image is always built.
+          publication are skipped. Empty disables the filter. Other events (workflow_dispatch, tags...) always build.
         required: false
         type: string
         default: |
@@ -118,56 +100,7 @@ jobs:
       digest: ${{ steps.export.outputs.digest }}
       built: ${{ steps.gate.outputs.build }}
     steps:
-      # Sur workflow_run, le contexte est la branche par défaut : sans ref explicite
-      # on construirait (et taguerait) le mauvais commit. On refuse plutôt que de
-      # publier une image fausse sous le tag d'une branche.
-      - name: Resolve target commit
-        id: target
-        env:
-          EVENT_NAME: ${{ github.event_name }}
-          INPUT_REF: ${{ inputs.ref }}
-          INPUT_BRANCH: ${{ inputs.branch }}
-        run: |
-          set -euo pipefail
-          if [ -z "$INPUT_REF" ]; then
-            if [ "$EVENT_NAME" = "workflow_run" ]; then
-              echo "::error::on workflow_run, pass ref: github.event.workflow_run.head_sha (and branch: github.event.workflow_run.head_branch)"
-              exit 1
-            fi
-            {
-              echo 'tags<<EOF_TAGS'
-              echo 'type=sha,format=long,prefix=sha-'
-              echo 'type=ref,event=branch'
-              echo 'EOF_TAGS'
-            } >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-
-          if ! [[ "$INPUT_REF" =~ ^[0-9a-f]{40}$ ]]; then
-            echo "::error::ref must be a full 40-character commit SHA, got '${INPUT_REF}'"
-            exit 1
-          fi
-
-          branch_tag=''
-          if [ -n "$INPUT_BRANCH" ]; then
-            branch_tag="${INPUT_BRANCH//[^a-zA-Z0-9._-]/-}"
-            branch_tag="${branch_tag:0:128}"
-          fi
-
-          {
-            echo "revision=${INPUT_REF}"
-            echo 'tags<<EOF_TAGS'
-            echo "type=raw,value=sha-${INPUT_REF}"
-            if [ -n "$branch_tag" ]; then
-              echo "type=raw,value=${branch_tag}"
-            fi
-            echo 'EOF_TAGS'
-          } >> "$GITHUB_OUTPUT"
-          echo "Building ${INPUT_REF}${branch_tag:+ (branch tag ${branch_tag})}."
-
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ inputs.ref }}
 
       # Filtre dans le job plutôt que paths-ignore sur le workflow : le job tourne
       # toujours et rend un statut, donc un check requis ne reste jamais en attente.
@@ -177,7 +110,6 @@ jobs:
           IGNORE_PATHS: ${{ inputs.ignore_paths }}
           EVENT_NAME: ${{ github.event_name }}
           GIT_REF: ${{ github.ref }}
-          INPUT_REF: ${{ inputs.ref }}
         run: |
           set -euo pipefail
           filter=false
@@ -185,10 +117,6 @@ jobs:
             pull_request) filter=true ;;
             push) [[ "$GIT_REF" == refs/heads/* ]] && filter=true ;;
           esac
-          if [ -n "$INPUT_REF" ]; then
-            filter=false
-          fi
-
           patterns="$(printf '%s\n' "$IGNORE_PATHS" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' | grep -v '^$' || true)"
           if [ -z "$patterns" ]; then
             filter=false
@@ -275,16 +203,15 @@ jobs:
       # Contrat de tags : exactement deux par commit poussé.
       #   sha-<commit long>  -> traçabilité et rollback
       #   <branche>          -> dev | staging | main, consommé par Watchtower
-      # Sur workflow_run, les deux viennent des inputs ref et branch (voir
-      # « Resolve target commit »), pas du contexte de l'événement.
       - name: Extract Docker metadata
         id: meta
         if: steps.gate.outputs.build == 'true'
         uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
         with:
           images: ${{ env.IMAGE_NAME }}
-          tags: ${{ steps.target.outputs.tags }}
-          labels: ${{ steps.target.outputs.revision != '' && format('org.opencontainers.image.revision={0}', steps.target.outputs.revision) || '' }}
+          tags: |
+            type=sha,format=long,prefix=sha-
+            type=ref,event=branch
 
       # Cache BuildKit dans le cache GitHub (type=gha), une portée par dépôt.
       # mode=max garde aussi les couches intermédiaires (pnpm install compris).

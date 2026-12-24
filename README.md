@@ -32,19 +32,16 @@ Available workflows:
   `dive --ci`, `dockle` and Trivy — same path on a pull request and on a branch. Only then, and only when `push` is
   true, a second build publishes to GHCR: every layer is served from the cache of the audited build, so the published
   image is the one that was inspected, and it carries the provenance and SBOM attestations the local build cannot
-  export. BuildKit layers live in the GitHub cache (`type=gha`, `mode=max`, one scope per repository shared by every
-  branch): the audited build reads and writes it, the publish build reads it. Tags: exactly `sha-<long commit>` and
-  `<branch>` per published commit. Inputs:
-  - `push`; `ref` and `branch`, to build the commit a `workflow_run` points at (see
-    [Publish only when the CI passed](#publish-and-deploy-only-when-the-ci-passed)) — `ref` must be a full SHA, and the
-    job refuses to run on `workflow_run` without it rather than tag the default branch's commit;
+  export. BuildKit layers live in the GitHub cache (`type=gha`, `mode=max`, one scope per repository): the audited
+  build reads and writes it, the publish build reads it. GitHub lets a run read the entries of its own branch and of
+  the default branch (plus the base branch for a pull request). Tags: exactly `sha-<long commit>` and `<branch>` per
+  published commit. Inputs:
+  - `push`;
   - `ignore_paths` (newline-separated globs, default `**/*.md`, `docs/**`, `.github/ISSUE_TEMPLATE/**`, `LICENSE`): on
     a pull request or a branch push that only touches those files, the job still runs and reports success — a required
     check never stays pending — but the build, scans and publication are skipped (`dorny/paths-filter`, git diff
-    against the pull request base or `github.event.before`). Empty disables the filter. It is not applied with `ref`:
-    a `workflow_run` does not carry the range of the original push, so the image is always built — the CI's own
-    `paths-ignore` already keeps a doc-only push from triggering it. The `built` output tells whether the image was
-    built;
+    against the pull request base or `github.event.before`). Empty disables the filter; other events always build. The
+    `built` output tells whether the image was built;
   - each tool pinned and pointed at its config: `hadolint_version`/`hadolint_config`, `dive_version`/`dive_config`,
     `dockle_version`/`dockle_exit_level`, `trivy_severity`.
 - `.github/workflows/deploy.yml`: ask the Watchtower HTTP API of the target host to pull the image tagged for an
@@ -88,49 +85,49 @@ repository tunes its own thresholds without touching this repository:
 
 ### Publish and deploy only when the CI passed
 
-`Container` is not triggered by the push itself but by the end of the `CI` workflow (`workflow_run`), and only builds,
-publishes and deploys when that run succeeded. A red CI therefore never ships an image. Pull requests still build and
-scan the image without publishing it, whatever the CI says.
+One workflow file per application holds the quality gates, the image and the deployment, chained by `needs:`: the
+image is only built when the gates passed, and only deployed once it is published. A red CI therefore never ships an
+image. On a pull request the image is built and scanned, never published, and only once the gates passed. There is no
+`paths-ignore` at workflow level: every check reports, and `container.yml` skips its build itself on doc-only changes.
 
 ```yaml
-name: Container
+name: CI
 
 on:
-  pull_request:
+  push:
     branches: [dev, staging, main]
-  workflow_run:
-    workflows: [CI]          # the `name:` of the CI workflow, exactly
-    types: [completed]
+  pull_request:
     branches: [dev, staging, main]
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.workflow_run.head_branch || github.ref }}
+  group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 permissions:
   contents: read
-  packages: write
-  id-token: write
 
 jobs:
-  build-and-publish:
-    name: Build and Publish
-    # On workflow_run: only a successful CI run of a push (never a pull request run,
-    # whose code may come from a fork).
-    if: >-
-      github.event_name == 'pull_request' ||
-      (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push')
+  quality:
+    name: Quality
+    uses: DaVinciBot/shared-workflows/.github/workflows/ci.yml@v8.0.0
+    secrets: inherit
+
+  container:
+    name: Container
+    needs: quality
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
     uses: DaVinciBot/shared-workflows/.github/workflows/container.yml@v8.0.0
     with:
-      push: ${{ github.event_name == 'workflow_run' }}
-      ref: ${{ github.event.workflow_run.head_sha }}
-      branch: ${{ github.event.workflow_run.head_branch }}
+      push: ${{ github.event_name == 'push' }}
     secrets: inherit
 
   deploy-dev:
     name: Deploy Dev
-    if: github.event_name == 'workflow_run' && github.event.workflow_run.head_branch == 'dev'
-    needs: build-and-publish
+    if: github.event_name == 'push' && github.ref == 'refs/heads/dev' && needs.container.outputs.built == 'true'
+    needs: container
     uses: DaVinciBot/shared-workflows/.github/workflows/deploy.yml@v8.0.0
     with:
       environment: dev
@@ -138,16 +135,8 @@ jobs:
     secrets: inherit
 ```
 
-Things to know about `workflow_run`:
-
-- GitHub only fires it from the copy of the workflow on the **default branch**, and runs that copy: a change to
-  `Container` takes effect once merged into the default branch.
-- The run happens in the context of the default branch (`github.sha`, `github.ref`). That is why the commit and the
-  branch are passed explicitly through `ref` and `branch`; the tags stay `sha-<commit of the CI run>` and `<branch of
-  the CI run>`. It also means the BuildKit cache it writes belongs to the default branch, which every branch and pull
-  request can read.
-- A push skipped by the CI's `paths-ignore` runs no CI, hence no `Container`: no image is rebuilt for it.
-- The manual `Deploy` workflow (`workflow_dispatch`, staging and prod, optional `image_tag` for a rollback) is unchanged.
+The checks then read `Quality / Quality gates`, `Container / Container Image` and `Deploy Dev / Deploy dev`. The manual
+`Deploy` workflow (`workflow_dispatch`, staging and prod, optional `image_tag` for a rollback) stays a separate file.
 
 ### Security scan
 
@@ -190,8 +179,9 @@ v8.0.0 runs every job on GitHub-hosted runners, with GitHub's caches, and change
    `.github/actionlint.yaml` (delete the file if that was all it held).
 4. `ci.yml` now runs one job named `Quality gates` instead of one job per gate (`Typecheck`, `Lint`, `Unit Tests`,
    `Build`): update the required status checks of the branch rules accordingly.
-5. Switch `Container` (and its `deploy-dev` job) to the [`workflow_run` template](#publish-and-deploy-only-when-the-ci-passed),
-   and drop its `push: tags` trigger: a tag push only re-tagged the `sha-<commit>` image already built from the branch.
+5. Merge `CI`, `Container` and its `deploy-dev` job into [one workflow file](#publish-and-deploy-only-when-the-ci-passed)
+   chained by `needs:`, delete the separate `container.yml`, drop the workflow-level `paths-ignore`, and publish only
+   from `dev`, `staging` and `main` (no more `push: tags`, `master`, `release/**` or `hotfix/**` trigger).
 6. Set the security scan triggers to the [recommended ones](#security-scan).
 7. Pass dummy values to `e2e.yml` through `env`, and skip the tests that need a real Supabase.
 8. `container.yml` no longer asks for `security-events: write` (it never uploaded SARIF); the caller may drop it.
