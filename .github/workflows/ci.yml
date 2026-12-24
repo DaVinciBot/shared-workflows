@@ -38,6 +38,18 @@ on:
         required: false
         type: string
         default: ''
+      ignore_paths:
+        description: >-
+          Newline-separated globs of files the quality gates never need to check. On a pull_request or a branch push,
+          when every changed file matches one of them, the job still runs and reports success, but the install and the
+          commands are skipped. Empty disables the filter. Other events (workflow_dispatch, tags...) always run the gates.
+        required: false
+        type: string
+        default: |
+          **/*.md
+          docs/**
+          .github/ISSUE_TEMPLATE/**
+          LICENSE
     secrets:
       PACKAGES_READ_TOKEN:
         description: Token with read:packages used to install private @davincibot packages.
@@ -54,17 +66,83 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
+      # Filtre dans le job plutôt que paths-ignore sur le workflow : le job tourne
+      # toujours et rend un statut, donc un check requis ne reste jamais en attente.
+      - name: Resolve change filter
+        id: scope
+        env:
+          IGNORE_PATHS: ${{ inputs.ignore_paths }}
+          EVENT_NAME: ${{ github.event_name }}
+          GIT_REF: ${{ github.ref }}
+        run: |
+          set -euo pipefail
+          filter=false
+          case "$EVENT_NAME" in
+            pull_request) filter=true ;;
+            push) [[ "$GIT_REF" == refs/heads/* ]] && filter=true ;;
+          esac
+          patterns="$(printf '%s\n' "$IGNORE_PATHS" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' | grep -v '^$' || true)"
+          if [ -z "$patterns" ]; then
+            filter=false
+          fi
+
+          echo "filter=${filter}" >> "$GITHUB_OUTPUT"
+          if [ "$filter" != "true" ]; then
+            exit 0
+          fi
+
+          # Un fichier compte pour les contrôles s'il ne correspond à aucun motif
+          # ignoré (predicate-quantifier: every sur '**' et les motifs niés).
+          {
+            echo 'filters<<EOF_FILTERS'
+            echo 'build:'
+            echo "  - '**'"
+            while IFS= read -r pattern; do
+              printf "  - '!%s'\n" "${pattern//\'/\'\'}"
+            done <<< "$patterns"
+            echo 'EOF_FILTERS'
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Detect changes
+        id: changes
+        if: steps.scope.outputs.filter == 'true'
+        uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
+        with:
+          # Pas de token : détection par git (pas besoin de pull-requests: read).
+          # Sur un push, base = la branche poussée, donc comparaison avec
+          # github.event.before ; sur une PR, avec le commit de base de la PR.
+          token: ''
+          base: ${{ github.event_name == 'push' && github.ref_name || '' }}
+          predicate-quantifier: every
+          filters: ${{ steps.scope.outputs.filters }}
+
+      - name: Decide whether to run the gates
+        id: gate
+        env:
+          FILTERED: ${{ steps.scope.outputs.filter }}
+          CHANGED: ${{ steps.changes.outputs.build }}
+        run: |
+          if [ "$FILTERED" = "true" ] && [ "$CHANGED" != "true" ]; then
+            echo "build=false" >> "$GITHUB_OUTPUT"
+            echo "Only ignored paths changed: install and quality gates skipped." | tee -a "$GITHUB_STEP_SUMMARY"
+          else
+            echo "build=true" >> "$GITHUB_OUTPUT"
+          fi
+
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        if: steps.gate.outputs.build == 'true'
         with:
           version: ${{ inputs.pnpm_version }}
           standalone: true
 
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        if: steps.gate.outputs.build == 'true'
         with:
           node-version-file: ${{ inputs.node_version_file }}
           cache: pnpm
 
       - name: Install dependencies
+        if: steps.gate.outputs.build == 'true'
         env:
           NPM_TOKEN: ${{ secrets.PACKAGES_READ_TOKEN }}
           INSTALL_FILTER: ${{ inputs.install_filter }}
@@ -81,6 +159,7 @@ jobs:
       # échec n'arrête pas les suivantes, pour voir tous les problèmes d'un coup,
       # mais le job échoue si au moins une commande a échoué.
       - name: Run quality gates
+        if: steps.gate.outputs.build == 'true'
         working-directory: ${{ inputs.working_directory }}
         env:
           COMMANDS: >-

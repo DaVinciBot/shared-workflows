@@ -25,7 +25,9 @@ Available workflows:
   `node_version_file`, `working_directory` (directory the commands run in — dependencies are still installed from the
   repo root so pnpm workspaces link correctly), `commands` (JSON array of `{name, command}` to run only the scripts a
   package defines; overrides the default gates), `install_filter` (a pnpm filter, `...` appended, so a monorepo leg
-  installs one package and its workspace dependencies instead of the whole workspace). The `working_directory`/`commands`
+  installs one package and its workspace dependencies instead of the whole workspace), `ignore_paths` (same filter and
+  defaults as in `container.yml` below: on a pull request or a branch push that only touches docs, the job reports
+  success without installing or running anything). The `working_directory`/`commands`
   inputs let a monorepo call the workflow once per package (see [DaVinciBot/packages](https://github.com/DaVinciBot/packages)).
 - `.github/workflows/container.yml`: build and publish application containers. Nothing is published before the gates
   pass: `hadolint` runs on the Dockerfile, the image is then built with `load` (never `push`) and inspected locally by
@@ -88,7 +90,9 @@ repository tunes its own thresholds without touching this repository:
 One workflow file per application holds the quality gates, the image and the deployment, chained by `needs:`: the
 image is only built when the gates passed, and only deployed once it is published. A red CI therefore never ships an
 image. On a pull request the image is built and scanned, never published, and only once the gates passed. There is no
-`paths-ignore` at workflow level: every check reports, and `container.yml` skips its build itself on doc-only changes.
+`paths-ignore` at workflow level: every check reports, and `ci.yml` and `container.yml` skip their work themselves on
+doc-only changes; the deploy job only runs when a new image was published (`built` output). Concurrency is set per job:
+a newer push cancels the gates and the image build of an older one, never a deployment in progress.
 
 ```yaml
 name: CI
@@ -99,22 +103,26 @@ on:
   pull_request:
     branches: [dev, staging, main]
 
-concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
-
 permissions:
   contents: read
 
+# No workflow-level concurrency: it would also cancel a deployment in progress.
+# The gates and the image build can be cancelled, the deployment never.
 jobs:
   quality:
     name: Quality
+    concurrency:
+      group: ${{ github.workflow }}-${{ github.ref }}-quality
+      cancel-in-progress: true
     uses: DaVinciBot/shared-workflows/.github/workflows/ci.yml@v8.0.0
     secrets: inherit
 
   container:
     name: Container
     needs: quality
+    concurrency:
+      group: ${{ github.workflow }}-${{ github.ref }}-container
+      cancel-in-progress: true
     permissions:
       contents: read
       packages: write
@@ -128,6 +136,10 @@ jobs:
     name: Deploy Dev
     if: github.event_name == 'push' && github.ref == 'refs/heads/dev' && needs.container.outputs.built == 'true'
     needs: container
+    # Same group as the manual Deploy workflow for this environment.
+    concurrency:
+      group: Deploy-dev
+      cancel-in-progress: false
     uses: DaVinciBot/shared-workflows/.github/workflows/deploy.yml@v8.0.0
     with:
       environment: dev
@@ -180,8 +192,9 @@ v8.0.0 runs every job on GitHub-hosted runners, with GitHub's caches, and change
 4. `ci.yml` now runs one job named `Quality gates` instead of one job per gate (`Typecheck`, `Lint`, `Unit Tests`,
    `Build`): update the required status checks of the branch rules accordingly.
 5. Merge `CI`, `Container` and its `deploy-dev` job into [one workflow file](#publish-and-deploy-only-when-the-ci-passed)
-   chained by `needs:`, delete the separate `container.yml`, drop the workflow-level `paths-ignore`, and publish only
-   from `dev`, `staging` and `main` (no more `push: tags`, `master`, `release/**` or `hotfix/**` trigger).
+   chained by `needs:`, delete the separate `container.yml`, drop the workflow-level `paths-ignore` and `concurrency`
+   (set it per job, with `cancel-in-progress: false` on the deploy job), and trigger only on `dev`, `staging` and
+   `main` (no more `push: tags`, `master`, `release/**` or `hotfix/**`).
 6. Set the security scan triggers to the [recommended ones](#security-scan).
 7. Pass dummy values to `e2e.yml` through `env`, and skip the tests that need a real Supabase.
 8. `container.yml` no longer asks for `security-events: write` (it never uploaded SARIF); the caller may drop it.
