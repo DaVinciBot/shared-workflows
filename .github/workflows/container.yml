@@ -3,19 +3,41 @@ name: Shared Container
 on:
   workflow_call:
     inputs:
-      runner:
-        description: >-
-          Runner the jobs run on, as a JSON array of labels. Defaults to the self-hosted runner of the
-          organisation in Helsinki; pass another array, such as '["ubuntu-latest"]', for a job that
-          really needs a GitHub-hosted VM.
-        required: false
-        type: string
-        default: '["self-hosted", "helsinki"]'
       push:
         description: Push the image to GHCR.
         required: false
         type: boolean
         default: false
+      ref:
+        description: >-
+          Full commit SHA to build instead of the commit of the triggering event. Required when the caller runs on
+          workflow_run (pass github.event.workflow_run.head_sha): that event runs on the default branch, so neither the
+          checkout nor the tags would match the commit the CI validated. Also sets the sha-<commit> tag and the
+          org.opencontainers.image.revision label.
+        required: false
+        type: string
+        default: ''
+      branch:
+        description: >-
+          Branch tag to publish alongside sha-<commit> when ref is set (pass github.event.workflow_run.head_branch).
+          Characters a Docker tag cannot hold are replaced by '-'. Ignored when ref is empty: the branch tag then comes
+          from the triggering push.
+        required: false
+        type: string
+        default: ''
+      ignore_paths:
+        description: >-
+          Newline-separated globs of files that never need a new image. On a pull_request or a branch push, when every
+          changed file matches one of them, the job still runs and reports success, but the build, the scans and the
+          publication are skipped. Empty disables the filter. Not applied with ref (workflow_run): the range of the
+          original push is unknown there, so the image is always built.
+        required: false
+        type: string
+        default: |
+          **/*.md
+          docs/**
+          .github/ISSUE_TEMPLATE/**
+          LICENSE
       image_name:
         description: Full image name. Defaults to ghcr.io/<owner>/<repo>.
         required: false
@@ -36,14 +58,6 @@ on:
         required: false
         type: string
         default: CRITICAL
-      trivy_cache_dir:
-        description: >-
-          Persistent Trivy cache on the self-hosted runner. The vulnerability database weighs several hundred
-          megabytes and is re-downloaded on every run without it. Ignored on a GitHub-hosted runner, where the
-          directory would die with the VM and the action caches the database through GitHub instead.
-        required: false
-        type: string
-        default: /home/gha-runner/trivy-cache
       hadolint_version:
         description: hadolint image tag used to lint the Dockerfile.
         required: false
@@ -74,14 +88,6 @@ on:
         required: false
         type: string
         default: WARN
-      buildx_cache_dir:
-        description: >-
-          Root of the buildx local cache on the self-hosted runner. One subdirectory per repository, so two repos never
-          share a cache. Kept bounded by writing to a scratch directory and swapping it in after the build. Ignored on a
-          GitHub-hosted runner, where the build runs without cache.
-        required: false
-        type: string
-        default: /home/gha-runner/buildx-cache
     secrets:
       PACKAGES_READ_TOKEN:
         description: Token with read:packages, mounted as build secret to install private @davincibot packages inside the image build.
@@ -93,25 +99,146 @@ on:
       digest:
         description: Published image digest.
         value: ${{ jobs.container.outputs.digest }}
+      built:
+        description: "'true' when the image was built, 'false' when only ignored paths changed and the build was skipped."
+        value: ${{ jobs.container.outputs.built }}
 
 permissions:
   contents: read
   packages: write
   id-token: write
-  security-events: write
 
 jobs:
   container:
     name: Container Image
-    runs-on: ${{ fromJSON(inputs.runner) }}
+    runs-on: ubuntu-latest
     timeout-minutes: 35
     outputs:
       image: ${{ steps.export.outputs.image }}
       digest: ${{ steps.export.outputs.digest }}
+      built: ${{ steps.gate.outputs.build }}
     steps:
-      - uses: actions/checkout@v7
+      # Sur workflow_run, le contexte est la branche par défaut : sans ref explicite
+      # on construirait (et taguerait) le mauvais commit. On refuse plutôt que de
+      # publier une image fausse sous le tag d'une branche.
+      - name: Resolve target commit
+        id: target
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_REF: ${{ inputs.ref }}
+          INPUT_BRANCH: ${{ inputs.branch }}
+        run: |
+          set -euo pipefail
+          if [ -z "$INPUT_REF" ]; then
+            if [ "$EVENT_NAME" = "workflow_run" ]; then
+              echo "::error::on workflow_run, pass ref: github.event.workflow_run.head_sha (and branch: github.event.workflow_run.head_branch)"
+              exit 1
+            fi
+            {
+              echo 'tags<<EOF_TAGS'
+              echo 'type=sha,format=long,prefix=sha-'
+              echo 'type=ref,event=branch'
+              echo 'EOF_TAGS'
+            } >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if ! [[ "$INPUT_REF" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::ref must be a full 40-character commit SHA, got '${INPUT_REF}'"
+            exit 1
+          fi
+
+          branch_tag=''
+          if [ -n "$INPUT_BRANCH" ]; then
+            branch_tag="${INPUT_BRANCH//[^a-zA-Z0-9._-]/-}"
+            branch_tag="${branch_tag:0:128}"
+          fi
+
+          {
+            echo "revision=${INPUT_REF}"
+            echo 'tags<<EOF_TAGS'
+            echo "type=raw,value=sha-${INPUT_REF}"
+            if [ -n "$branch_tag" ]; then
+              echo "type=raw,value=${branch_tag}"
+            fi
+            echo 'EOF_TAGS'
+          } >> "$GITHUB_OUTPUT"
+          echo "Building ${INPUT_REF}${branch_tag:+ (branch tag ${branch_tag})}."
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref }}
+
+      # Filtre dans le job plutôt que paths-ignore sur le workflow : le job tourne
+      # toujours et rend un statut, donc un check requis ne reste jamais en attente.
+      - name: Resolve change filter
+        id: scope
+        env:
+          IGNORE_PATHS: ${{ inputs.ignore_paths }}
+          EVENT_NAME: ${{ github.event_name }}
+          GIT_REF: ${{ github.ref }}
+          INPUT_REF: ${{ inputs.ref }}
+        run: |
+          set -euo pipefail
+          filter=false
+          case "$EVENT_NAME" in
+            pull_request) filter=true ;;
+            push) [[ "$GIT_REF" == refs/heads/* ]] && filter=true ;;
+          esac
+          if [ -n "$INPUT_REF" ]; then
+            filter=false
+          fi
+
+          patterns="$(printf '%s\n' "$IGNORE_PATHS" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' | grep -v '^$' || true)"
+          if [ -z "$patterns" ]; then
+            filter=false
+          fi
+
+          echo "filter=${filter}" >> "$GITHUB_OUTPUT"
+          if [ "$filter" != "true" ]; then
+            exit 0
+          fi
+
+          # Un fichier compte pour la construction s'il ne correspond à aucun motif
+          # ignoré (predicate-quantifier: every sur '**' et les motifs niés).
+          {
+            echo 'filters<<EOF_FILTERS'
+            echo 'build:'
+            echo "  - '**'"
+            while IFS= read -r pattern; do
+              printf "  - '!%s'\n" "${pattern//\'/\'\'}"
+            done <<< "$patterns"
+            echo 'EOF_FILTERS'
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Detect changes
+        id: changes
+        if: steps.scope.outputs.filter == 'true'
+        uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
+        with:
+          # Pas de token : détection par git (pas besoin de pull-requests: read).
+          # Sur un push, base = la branche poussée, donc comparaison avec
+          # github.event.before ; sur une PR, avec le commit de base de la PR.
+          token: ''
+          base: ${{ github.event_name == 'push' && github.ref_name || '' }}
+          predicate-quantifier: every
+          filters: ${{ steps.scope.outputs.filters }}
+
+      - name: Decide whether to build
+        id: gate
+        env:
+          FILTERED: ${{ steps.scope.outputs.filter }}
+          CHANGED: ${{ steps.changes.outputs.build }}
+        run: |
+          if [ "$FILTERED" = "true" ] && [ "$CHANGED" != "true" ]; then
+            echo "build=false" >> "$GITHUB_OUTPUT"
+            echo "Only ignored paths changed: build, scans and publication skipped." | tee -a "$GITHUB_STEP_SUMMARY"
+          else
+            echo "build=true" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Lint Dockerfile
+        if: steps.gate.outputs.build == 'true'
         env:
           HADOLINT_IMAGE: hadolint/hadolint:${{ inputs.hadolint_version }}
           HADOLINT_CONFIG: ${{ inputs.hadolint_config }}
@@ -123,44 +250,23 @@ jobs:
             hadolint --no-color --config "$HADOLINT_CONFIG" "$DOCKERFILE"
 
       - name: Set image name
+        if: steps.gate.outputs.build == 'true'
         env:
           INPUT_IMAGE_NAME: ${{ inputs.image_name }}
           REPOSITORY: ${{ github.repository }}
         run: |
           IMAGE_NAME="${INPUT_IMAGE_NAME:-ghcr.io/${REPOSITORY}}"
           echo "IMAGE_NAME=${IMAGE_NAME,,}" >> "$GITHUB_ENV"
-
-      # Cache local du runner : les layers restent sur le disque de la box, rien ne transite
-      # par le cache réseau de GitHub. Un sous-dossier par repo évite les collisions.
-      # Hors runner self-hosted la machine est jetable : le répertoire naîtrait vide et
-      # mourrait avec la VM, donc on ne produit aucune option de cache et le build s'en passe.
-      - name: Resolve buildx cache directory
-        id: cache
-        env:
-          CACHE_ROOT: ${{ inputs.buildx_cache_dir }}
-          REPOSITORY: ${{ github.repository }}
-          RUNNER_ENVIRONMENT: ${{ runner.environment }}
-        run: |
-          if [ "$RUNNER_ENVIRONMENT" != "self-hosted" ]; then
-            echo "Runner $RUNNER_ENVIRONMENT : build sans cache local."
-            exit 0
-          fi
-
+          # Une portée de cache par dépôt, partagée par toutes les branches.
           slug="${REPOSITORY//\//-}"
-          dir="${CACHE_ROOT}/${slug,,}"
-          mkdir -p "$dir"
-          {
-            echo "dir=${dir}"
-            echo "scratch=${dir}-new"
-            echo "cache_from=type=local,src=${dir}"
-            echo "cache_to=type=local,dest=${dir}-new,mode=max"
-          } >> "$GITHUB_OUTPUT"
+          echo "CACHE_SCOPE=${slug,,}" >> "$GITHUB_ENV"
 
-      - uses: docker/setup-buildx-action@v4
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        if: steps.gate.outputs.build == 'true'
 
       - name: Login to GHCR
-        if: inputs.push
-        uses: docker/login-action@v4
+        if: steps.gate.outputs.build == 'true' && inputs.push
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -169,18 +275,23 @@ jobs:
       # Contrat de tags : exactement deux par commit poussé.
       #   sha-<commit long>  -> traçabilité et rollback
       #   <branche>          -> dev | staging | main, consommé par Watchtower
+      # Sur workflow_run, les deux viennent des inputs ref et branch (voir
+      # « Resolve target commit »), pas du contexte de l'événement.
       - name: Extract Docker metadata
         id: meta
-        uses: docker/metadata-action@v6
+        if: steps.gate.outputs.build == 'true'
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
         with:
           images: ${{ env.IMAGE_NAME }}
-          tags: |
-            type=sha,format=long,prefix=sha-
-            type=ref,event=branch
+          tags: ${{ steps.target.outputs.tags }}
+          labels: ${{ steps.target.outputs.revision != '' && format('org.opencontainers.image.revision={0}', steps.target.outputs.revision) || '' }}
 
+      # Cache BuildKit dans le cache GitHub (type=gha), une portée par dépôt.
+      # mode=max garde aussi les couches intermédiaires (pnpm install compris).
       - name: Build image
         id: build
-        uses: docker/build-push-action@v7
+        if: steps.gate.outputs.build == 'true'
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: ${{ inputs.context }}
           file: ${{ inputs.dockerfile }}
@@ -188,8 +299,8 @@ jobs:
           load: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
-          cache-from: ${{ steps.cache.outputs.cache_from }}
-          cache-to: ${{ steps.cache.outputs.cache_to }}
+          cache-from: type=gha,scope=${{ env.CACHE_SCOPE }}
+          cache-to: type=gha,mode=max,scope=${{ env.CACHE_SCOPE }}
           provenance: false
           sbom: false
           # Monté via RUN --mount=type=secret,id=npm_token dans les Dockerfiles ;
@@ -197,23 +308,9 @@ jobs:
           secrets: |
             npm_token=${{ secrets.PACKAGES_READ_TOKEN }}
 
-      # buildx n'expire jamais un cache local : sans rotation /home/gha-runner/buildx-cache grossit
-      # sans limite. On écrit dans un scratch puis on remplace, ce qui borne la taille
-      # à une génération de layers au lieu de toutes les cumuler.
-      - name: Rotate buildx cache
-        if: always() && steps.cache.outputs.scratch != ''
-        env:
-          CACHE_DIR: ${{ steps.cache.outputs.dir }}
-          CACHE_SCRATCH: ${{ steps.cache.outputs.scratch }}
-        run: |
-          if [ -d "$CACHE_SCRATCH" ]; then
-            rm -rf "$CACHE_DIR"
-            mv "$CACHE_SCRATCH" "$CACHE_DIR"
-          fi
-          du -sh "$CACHE_DIR" 2>/dev/null || true
-
       - name: Resolve image reference
         id: ref
+        if: steps.gate.outputs.build == 'true'
         env:
           TAGS: ${{ steps.meta.outputs.tags }}
         run: |
@@ -231,6 +328,7 @@ jobs:
           echo "ref=${REF}" >> "$GITHUB_OUTPUT"
 
       - name: Analyse image layers
+        if: steps.gate.outputs.build == 'true'
         env:
           DIVE_IMAGE: wagoodman/dive:${{ inputs.dive_version }}
           DIVE_CONFIG: ${{ inputs.dive_config }}
@@ -242,6 +340,7 @@ jobs:
             "$DIVE_IMAGE" --ci --ci-config "$DIVE_CONFIG" "$IMAGE_REF"
 
       - name: Lint image
+        if: steps.gate.outputs.build == 'true'
         env:
           DOCKLE_IMAGE: goodwithtech/dockle:${{ inputs.dockle_version }}
           DOCKLE_EXIT_LEVEL: ${{ inputs.dockle_exit_level }}
@@ -253,25 +352,9 @@ jobs:
             "$DOCKLE_IMAGE" \
             --no-color --exit-code 1 --exit-level "$DOCKLE_EXIT_LEVEL" "$IMAGE_REF"
 
-      # La base Trivy vit sur le disque de la box et sert tous les repos : un run
-      # ne la retélécharge plus, et les deux scans du job la partagent.
-      - name: Resolve Trivy cache directory
-        id: trivy_cache
-        env:
-          CACHE_ROOT: ${{ inputs.trivy_cache_dir }}
-          RUNNER_ENVIRONMENT: ${{ runner.environment }}
-        run: |
-          set -euo pipefail
-          if [ "$RUNNER_ENVIRONMENT" != "self-hosted" ]; then
-            echo "Runner $RUNNER_ENVIRONMENT : cache Trivy jetable, cache GitHub."
-            exit 0
-          fi
-          mkdir -p "$CACHE_ROOT"
-          echo "TRIVY_CACHE_DIR=${CACHE_ROOT}" >> "$GITHUB_ENV"
-          echo "local=true" >> "$GITHUB_OUTPUT"
-
       - name: Scan image
-        uses: aquasecurity/trivy-action@v0.36.0
+        if: steps.gate.outputs.build == 'true'
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
           image-ref: ${{ steps.ref.outputs.ref }}
           format: table
@@ -279,19 +362,21 @@ jobs:
           severity: ${{ inputs.trivy_severity }}
           ignore-unfixed: true
           exit-code: '1'
-          cache: ${{ steps.trivy_cache.outputs.local == 'true' && 'false' || 'true' }}
+          cache: 'true'
 
+      # Toutes les couches viennent du cache GitHub écrit par la construction
+      # auditée : l'image publiée est celle qui vient d'être inspectée.
       - name: Publish image
         id: publish
-        if: inputs.push
-        uses: docker/build-push-action@v7
+        if: steps.gate.outputs.build == 'true' && inputs.push
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: ${{ inputs.context }}
           file: ${{ inputs.dockerfile }}
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
-          cache-from: ${{ steps.cache.outputs.cache_from }}
+          cache-from: type=gha,scope=${{ env.CACHE_SCOPE }}
           provenance: true
           sbom: true
           secrets: |
@@ -299,6 +384,7 @@ jobs:
 
       - name: Export image metadata
         id: export
+        if: steps.gate.outputs.build == 'true'
         env:
           DIGEST: ${{ steps.publish.outputs.digest }}
           TAGS: ${{ steps.meta.outputs.tags }}
@@ -314,7 +400,8 @@ jobs:
           } > image-metadata.txt
 
       - name: Upload image metadata
-        uses: actions/upload-artifact@v7
+        if: steps.gate.outputs.build == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: image-metadata
           path: image-metadata.txt
@@ -322,7 +409,7 @@ jobs:
 
       - name: Generate image SBOM
         if: inputs.push && steps.publish.outputs.digest != ''
-        uses: anchore/sbom-action@v0
+        uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
         with:
           image: ${{ env.IMAGE_NAME }}@${{ steps.publish.outputs.digest }}
           format: spdx-json
@@ -330,7 +417,7 @@ jobs:
 
       - name: Upload image SBOM
         if: inputs.push && steps.publish.outputs.digest != ''
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: image-sbom
           path: image-sbom.spdx.json
@@ -338,7 +425,7 @@ jobs:
 
       - name: Install Cosign
         if: inputs.push && steps.publish.outputs.digest != ''
-        uses: sigstore/cosign-installer@v3
+        uses: sigstore/cosign-installer@7e8b541eb2e61bf99390e1afd4be13a184e9ebc5 # v3.10.1
 
       - name: Sign published image
         if: inputs.push && steps.publish.outputs.digest != ''

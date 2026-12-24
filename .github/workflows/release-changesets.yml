@@ -3,14 +3,6 @@ name: Shared Release (changesets)
 on:
   workflow_call:
     inputs:
-      runner:
-        description: >-
-          Runner the jobs run on, as a JSON array of labels. Defaults to the self-hosted runner of the
-          organisation in Helsinki; pass another array, such as '["ubuntu-latest"]', for a job that
-          really needs a GitHub-hosted VM.
-        required: false
-        type: string
-        default: '["self-hosted", "helsinki"]'
       pnpm_version:
         description: pnpm version to install.
         required: false
@@ -21,14 +13,6 @@ on:
         required: false
         type: string
         default: .nvmrc
-      pnpm_store_dir:
-        description: >-
-          Persistent pnpm store on the self-hosted runner, shared by every repository — the store is
-          content-addressed, so sharing it is what it is for. Ignored on a GitHub-hosted runner, where the
-          store dies with the VM.
-        required: false
-        type: string
-        default: /home/gha-runner/pnpm-store
       version_script:
         description: Command run by changesets to apply the changesets and bump versions.
         required: false
@@ -56,51 +40,30 @@ permissions:
 jobs:
   version:
     name: Version Packages PR
-    runs-on: ${{ fromJSON(inputs.runner) }}
+    runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: pnpm/action-setup@v6
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         with:
           version: ${{ inputs.pnpm_version }}
           standalone: true
 
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version-file: ${{ inputs.node_version_file }}
-
-      # Le store pnpm survit aux jobs sur la box : le garder à demeure évite de
-      # retélécharger le workspace à chaque « Version Packages ».
-      - name: Resolve pnpm store
-        id: store
-        env:
-          STORE_ROOT: ${{ inputs.pnpm_store_dir }}
-          RUNNER_ENVIRONMENT: ${{ runner.environment }}
-        run: |
-          set -euo pipefail
-          if [ "$RUNNER_ENVIRONMENT" != "self-hosted" ]; then
-            echo "Runner $RUNNER_ENVIRONMENT : store jetable."
-            exit 0
-          fi
-          mkdir -p "$STORE_ROOT"
-          echo "dir=${STORE_ROOT}" >> "$GITHUB_OUTPUT"
+          cache: pnpm
 
       # `changeset version` ne fait que réécrire des package.json et des CHANGELOG :
       # aucun script de cycle de vie n'est nécessaire pour ça.
       - name: Install dependencies
         env:
           NPM_TOKEN: ${{ secrets.PACKAGES_READ_TOKEN }}
-          STORE_DIR: ${{ steps.store.outputs.dir }}
         run: |
-          set -euo pipefail
-          args=(install --frozen-lockfile --ignore-scripts)
-          if [ -n "${STORE_DIR:-}" ]; then
-            args+=(--store-dir "$STORE_DIR")
-          fi
-          pnpm "${args[@]}"
+          pnpm install --frozen-lockfile --ignore-scripts
 
-      - uses: changesets/action@v2
+      - uses: changesets/action@8e7ff653316c02f4d48119ea3c54515d9625d65a # v2.2.0
         with:
           version-script: ${{ inputs.version_script }}
           pr-title: ${{ inputs.pr_title }}
