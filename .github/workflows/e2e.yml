@@ -3,14 +3,6 @@ name: Shared E2E
 on:
   workflow_call:
     inputs:
-      runner:
-        description: >-
-          Runner the jobs run on, as a JSON array of labels. Defaults to the self-hosted runner of the
-          organisation in Helsinki; pass another array, such as '["ubuntu-latest"]', for a job that
-          really needs a GitHub-hosted VM.
-        required: false
-        type: string
-        default: '["self-hosted", "helsinki"]'
       pnpm_version:
         description: pnpm version to install.
         required: false
@@ -21,27 +13,21 @@ on:
         required: false
         type: string
         default: .nvmrc
-      pnpm_store_dir:
-        description: >-
-          Persistent pnpm store on the self-hosted runner, shared by every repository — the store is
-          content-addressed, so sharing it is what it is for. Ignored on a GitHub-hosted runner, where the
-          store dies with the VM and setup-node caches it through GitHub instead.
-        required: false
-        type: string
-        default: /home/gha-runner/pnpm-store
       e2e_command:
         description: E2E command.
         required: false
         type: string
         default: pnpm test:e2e
-      playwright_install_deps:
+      env:
         description: >-
-          Install the Playwright system libraries with apt on every run. Off by default: the self-hosted runner shares
-          its host with production, and --with-deps needs passwordless sudo and mutates that host at each run. The
-          libraries are a one-off host setup instead; the browsers themselves persist in the runner cache.
+          Environment variables exported before the install and the E2E command, one KEY=value per line (blank lines and
+          lines starting with # are ignored). Meant for dummy values that let the app build and its preview server start
+          (SvelteKit fails with MissingEnvError when a $env/static or $env/dynamic variable is missing), such as
+          PUBLIC_SUPABASE_URL=https://example.supabase.co. The values are printed in the caller's workflow file: never
+          put a secret here.
         required: false
-        type: boolean
-        default: false
+        type: string
+        default: ''
     secrets:
       PACKAGES_READ_TOKEN:
         description: Token with read:packages used to install private @davincibot packages.
@@ -53,66 +39,62 @@ permissions:
 jobs:
   e2e:
     name: E2E Tests
-    runs-on: ${{ fromJSON(inputs.runner) }}
+    runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: pnpm/action-setup@v6
+      - name: Export E2E environment
+        if: inputs.env != ''
+        env:
+          E2E_ENV: ${{ inputs.env }}
+        run: |
+          set -euo pipefail
+          while IFS= read -r line || [ -n "$line" ]; do
+            line="${line#"${line%%[![:space:]]*}"}"
+            case "$line" in
+              '' | '#'*) continue ;;
+            esac
+            key="${line%%=*}"
+            if [ "$key" = "$line" ] || ! [[ "$key" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]]; then
+              echo "::error::invalid env line (expected KEY=value): ${line}"
+              exit 1
+            fi
+            case "$key" in
+              GITHUB_* | RUNNER_* | ACTIONS_* | PATH | NODE_OPTIONS | LD_PRELOAD | BASH_ENV | ENV)
+                echo "::error::${key} cannot be set through the env input"
+                exit 1
+                ;;
+            esac
+            printf '%s\n' "$line" >> "$GITHUB_ENV"
+            echo "Exported ${key}"
+          done <<< "$E2E_ENV"
+
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         with:
           version: ${{ inputs.pnpm_version }}
           standalone: true
 
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version-file: ${{ inputs.node_version_file }}
-          cache: ${{ runner.environment == 'self-hosted' && '' || 'pnpm' }}
-
-      # Le store pnpm survit aux jobs sur la box : le cache réseau de GitHub ferait
-      # un aller-retour de tarball par run pour un contenu déjà sur le disque. On le
-      # laisse donc à setup-node uniquement quand le runner est jetable.
-      - name: Resolve pnpm store
-        id: store
-        env:
-          STORE_ROOT: ${{ inputs.pnpm_store_dir }}
-          RUNNER_ENVIRONMENT: ${{ runner.environment }}
-        run: |
-          set -euo pipefail
-          if [ "$RUNNER_ENVIRONMENT" != "self-hosted" ]; then
-            echo "Runner $RUNNER_ENVIRONMENT : store jetable, cache GitHub."
-            exit 0
-          fi
-          mkdir -p "$STORE_ROOT"
-          echo "dir=${STORE_ROOT}" >> "$GITHUB_OUTPUT"
+          cache: pnpm
 
       - name: Install dependencies
         env:
           NPM_TOKEN: ${{ secrets.PACKAGES_READ_TOKEN }}
-          STORE_DIR: ${{ steps.store.outputs.dir }}
-        run: |
-          set -euo pipefail
-          args=(install --frozen-lockfile)
-          if [ -n "${STORE_DIR:-}" ]; then
-            args+=(--store-dir "$STORE_DIR")
-          fi
-          pnpm "${args[@]}"
+        run: pnpm install --frozen-lockfile
 
+      # VM jetable : on installe les bibliothèques système des navigateurs à chaque run.
       - name: Install Playwright browsers
-        env:
-          WITH_DEPS: ${{ inputs.playwright_install_deps }}
-        run: |
-          if [ "$WITH_DEPS" = "true" ]; then
-            pnpm exec playwright install --with-deps
-          else
-            pnpm exec playwright install
-          fi
+        run: pnpm exec playwright install --with-deps
 
       - name: Run e2e tests
         run: ${{ inputs.e2e_command }}
 
       - name: Upload Playwright report
         if: always()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: playwright-report
           path: |

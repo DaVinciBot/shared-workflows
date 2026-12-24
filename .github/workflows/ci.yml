@@ -3,14 +3,6 @@ name: Shared CI
 on:
   workflow_call:
     inputs:
-      runner:
-        description: >-
-          Runner the jobs run on, as a JSON array of labels. Defaults to the self-hosted runner of the
-          organisation in Helsinki; pass another array, such as '["ubuntu-latest"]', for a job that
-          really needs a GitHub-hosted VM.
-        required: false
-        type: string
-        default: '["self-hosted", "helsinki"]'
       pnpm_version:
         description: pnpm version to install.
         required: false
@@ -29,14 +21,6 @@ on:
         required: false
         type: string
         default: '.'
-      pnpm_store_dir:
-        description: >-
-          Persistent pnpm store on the self-hosted runner, shared by every repository — the store is
-          content-addressed, so sharing it is what it is for. Ignored on a GitHub-hosted runner, where the
-          store dies with the VM and setup-node caches it through GitHub instead.
-        required: false
-        type: string
-        default: /home/gha-runner/pnpm-store
       install_filter:
         description: >-
           pnpm filter limiting the install to one workspace package and its workspace dependencies
@@ -46,13 +30,26 @@ on:
         default: ''
       commands:
         description: >-
-          JSON array of {name, command} objects to run as the quality-gate
-          matrix. Use it to run only the scripts a given package actually
-          defines. When empty, the default gates (check, lint, test:unit,
-          build) run at the repository root.
+          JSON array of {name, command} objects run one after the other in a
+          single job, after a single install. Use it to run only the scripts a
+          given package actually defines. When empty, the default gates (check,
+          lint, test:unit, build) run. Every command runs even if an earlier one
+          fails; the job fails if any of them failed.
         required: false
         type: string
         default: ''
+      ignore_paths:
+        description: >-
+          Newline-separated globs of files the quality gates never need to check. On a pull_request or a branch push,
+          when every changed file matches one of them, the job still runs and reports success, but the install and the
+          commands are skipped. Empty disables the filter. Other events (workflow_dispatch, tags...) always run the gates.
+        required: false
+        type: string
+        default: |
+          **/*.md
+          docs/**
+          .github/ISSUE_TEMPLATE/**
+          LICENSE
     secrets:
       PACKAGES_READ_TOKEN:
         description: Token with read:packages used to install private @davincibot packages.
@@ -63,59 +60,151 @@ permissions:
 
 jobs:
   quality-gates:
-    name: ${{ matrix.name }}
-    runs-on: ${{ fromJSON(inputs.runner) }}
-    timeout-minutes: 20
-    strategy:
-      fail-fast: false
-      matrix:
-        include: ${{ fromJSON(inputs.commands != '' && inputs.commands || '[{"name":"Typecheck","command":"pnpm check"},{"name":"Lint","command":"pnpm lint"},{"name":"Unit Tests","command":"pnpm test:unit"},{"name":"Build","command":"pnpm build"}]') }}
+    name: Quality gates
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: pnpm/action-setup@v6
+      # Filtre dans le job plutôt que paths-ignore sur le workflow : le job tourne
+      # toujours et rend un statut, donc un check requis ne reste jamais en attente.
+      - name: Resolve change filter
+        id: scope
+        env:
+          IGNORE_PATHS: ${{ inputs.ignore_paths }}
+          EVENT_NAME: ${{ github.event_name }}
+          GIT_REF: ${{ github.ref }}
+        run: |
+          set -euo pipefail
+          filter=false
+          case "$EVENT_NAME" in
+            pull_request) filter=true ;;
+            push) [[ "$GIT_REF" == refs/heads/* ]] && filter=true ;;
+          esac
+          patterns="$(printf '%s\n' "$IGNORE_PATHS" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' | grep -v '^$' || true)"
+          if [ -z "$patterns" ]; then
+            filter=false
+          fi
+
+          echo "filter=${filter}" >> "$GITHUB_OUTPUT"
+          if [ "$filter" != "true" ]; then
+            exit 0
+          fi
+
+          # Un fichier compte pour les contrôles s'il ne correspond à aucun motif
+          # ignoré (predicate-quantifier: every sur '**' et les motifs niés).
+          {
+            echo 'filters<<EOF_FILTERS'
+            echo 'build:'
+            echo "  - '**'"
+            while IFS= read -r pattern; do
+              printf "  - '!%s'\n" "${pattern//\'/\'\'}"
+            done <<< "$patterns"
+            echo 'EOF_FILTERS'
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Detect changes
+        id: changes
+        if: steps.scope.outputs.filter == 'true'
+        uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
+        with:
+          # Pas de token : détection par git (pas besoin de pull-requests: read).
+          # Sur un push, base = la branche poussée, donc comparaison avec
+          # github.event.before ; sur une PR, avec le commit de base de la PR.
+          token: ''
+          base: ${{ github.event_name == 'push' && github.ref_name || '' }}
+          predicate-quantifier: every
+          filters: ${{ steps.scope.outputs.filters }}
+
+      - name: Decide whether to run the gates
+        id: gate
+        env:
+          FILTERED: ${{ steps.scope.outputs.filter }}
+          CHANGED: ${{ steps.changes.outputs.build }}
+        run: |
+          if [ "$FILTERED" = "true" ] && [ "$CHANGED" != "true" ]; then
+            echo "build=false" >> "$GITHUB_OUTPUT"
+            echo "Only ignored paths changed: install and quality gates skipped." | tee -a "$GITHUB_STEP_SUMMARY"
+          else
+            echo "build=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        if: steps.gate.outputs.build == 'true'
         with:
           version: ${{ inputs.pnpm_version }}
           standalone: true
 
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        if: steps.gate.outputs.build == 'true'
         with:
           node-version-file: ${{ inputs.node_version_file }}
-          cache: ${{ runner.environment == 'self-hosted' && '' || 'pnpm' }}
-
-      # Le store pnpm survit aux jobs sur la box : le cache réseau de GitHub ferait
-      # un aller-retour de tarball par run pour un contenu déjà sur le disque. On le
-      # laisse donc à setup-node uniquement quand le runner est jetable.
-      - name: Resolve pnpm store
-        id: store
-        env:
-          STORE_ROOT: ${{ inputs.pnpm_store_dir }}
-          RUNNER_ENVIRONMENT: ${{ runner.environment }}
-        run: |
-          set -euo pipefail
-          if [ "$RUNNER_ENVIRONMENT" != "self-hosted" ]; then
-            echo "Runner $RUNNER_ENVIRONMENT : store jetable, cache GitHub."
-            exit 0
-          fi
-          mkdir -p "$STORE_ROOT"
-          echo "dir=${STORE_ROOT}" >> "$GITHUB_OUTPUT"
+          cache: pnpm
 
       - name: Install dependencies
+        if: steps.gate.outputs.build == 'true'
         env:
           NPM_TOKEN: ${{ secrets.PACKAGES_READ_TOKEN }}
-          STORE_DIR: ${{ steps.store.outputs.dir }}
           INSTALL_FILTER: ${{ inputs.install_filter }}
         run: |
           set -euo pipefail
           args=(install --frozen-lockfile)
-          if [ -n "${STORE_DIR:-}" ]; then
-            args+=(--store-dir "$STORE_DIR")
-          fi
           if [ -n "${INSTALL_FILTER:-}" ]; then
             args+=(--filter "${INSTALL_FILTER}...")
           fi
           pnpm "${args[@]}"
 
-      - name: Run ${{ matrix.name }}
-        run: ${{ matrix.command }}
+      # Une seule installation, puis les contrôles à la suite. Chaque commande a
+      # sa section repliable dans les logs et sa ligne dans le résumé du job ; un
+      # échec n'arrête pas les suivantes, pour voir tous les problèmes d'un coup,
+      # mais le job échoue si au moins une commande a échoué.
+      - name: Run quality gates
+        if: steps.gate.outputs.build == 'true'
         working-directory: ${{ inputs.working_directory }}
+        env:
+          COMMANDS: >-
+            ${{ inputs.commands != '' && inputs.commands || '[{"name":"Typecheck","command":"pnpm check"},{"name":"Lint","command":"pnpm lint"},{"name":"Unit Tests","command":"pnpm test:unit"},{"name":"Build","command":"pnpm build"}]' }}
+        run: |
+          # Le shell par défaut des runners tourne en `bash -e` : on le désactive
+          # pour lancer toutes les commandes, l'échec global est géré à la fin.
+          set +e
+          set -uo pipefail
+
+          if ! count="$(jq -e 'if type == "array" and length > 0 then length else error("empty") end' <<< "$COMMANDS")"; then
+            echo "::error::the commands input must be a non-empty JSON array of {name, command} objects"
+            exit 1
+          fi
+
+          failed=()
+          {
+            echo '| Gate | Command | Result | Duration |'
+            echo '|------|---------|--------|----------|'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          for i in $(seq 0 $((count - 1))); do
+            name="$(jq -r ".[$i].name" <<< "$COMMANDS")"
+            command="$(jq -r ".[$i].command" <<< "$COMMANDS")"
+
+            echo "::group::${name}: ${command}"
+            start=$SECONDS
+            bash -eo pipefail -c "$command"
+            status=$?
+            duration=$((SECONDS - start))
+            echo "::endgroup::"
+
+            if [ "$status" -eq 0 ]; then
+              result='✅ passed'
+              echo "${name}: passed in ${duration}s"
+            else
+              result="❌ failed (exit ${status})"
+              failed+=("$name")
+              echo "::error title=${name}::\`${command}\` failed with exit code ${status}"
+            fi
+            echo "| ${name//|/\\|} | \`${command//|/\\|}\` | ${result} | ${duration}s |" >> "$GITHUB_STEP_SUMMARY"
+          done
+
+          if [ "${#failed[@]}" -gt 0 ]; then
+            printf -v list '%s, ' "${failed[@]}"
+            echo "::error::${#failed[@]} quality gate(s) failed: ${list%, }"
+            exit 1
+          fi
