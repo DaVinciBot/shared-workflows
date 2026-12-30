@@ -9,58 +9,69 @@ Application repositories should call reusable workflows by release tag:
 ```yaml
 jobs:
   ci:
-    uses: DaVinciBot/shared-workflows/.github/workflows/ci.yml@v7.2.0
+    uses: DaVinciBot/shared-workflows/.github/workflows/ci.yml@v8.0.0
 ```
+
+Every job runs on a GitHub-hosted `ubuntu-latest` runner. Every action is pinned on a full commit SHA, with the tag as a
+trailing comment (`uses: actions/checkout@<sha> # v7.0.1`); Dependabot (`github-actions`) bumps both. The tools run
+through `docker run` (hadolint, dive, dockle, checkov) stay pinned on an image tag given by an input.
 
 Available workflows:
 
-- `.github/workflows/ci.yml`: shared quality gates. By default runs `pnpm check`, `pnpm lint`, `pnpm test:unit`,
-  `pnpm build` at the repository root. Inputs: `pnpm_version`, `node_version_file`, `working_directory` (directory the
-  gate commands run in — dependencies are still installed from the repo root so pnpm workspaces link correctly),
-  `commands` (JSON array of `{name, command}` to run only the scripts a package defines; overrides the default gates),
-  `install_filter` (a pnpm filter, `...` appended, so a monorepo leg installs one package and its workspace dependencies
-  instead of the whole workspace), `pnpm_store_dir`. The `working_directory`/`commands` inputs let a monorepo call the
-  workflow once per package (see [DaVinciBot/packages](https://github.com/DaVinciBot/packages)).
+- `.github/workflows/ci.yml`: shared quality gates, in **one job**: a single checkout and `pnpm install` (store cached
+  by `setup-node`), then the commands one after the other. By default `pnpm check`, `pnpm lint`, `pnpm test:unit` and
+  `pnpm build`. Every command runs even if an earlier one fails, each in its own collapsible log section, with one line
+  per command (result and duration) in the job summary; the job fails if any command failed. Inputs: `pnpm_version`,
+  `node_version_file`, `working_directory` (directory the commands run in — dependencies are still installed from the
+  repo root so pnpm workspaces link correctly), `commands` (JSON array of `{name, command}` to run only the scripts a
+  package defines; overrides the default gates), `install_filter` (a pnpm filter, `...` appended, so a monorepo leg
+  installs one package and its workspace dependencies instead of the whole workspace), `ignore_paths` (same filter and
+  defaults as in `container.yml` below: on a pull request or a branch push that only touches docs, the job reports
+  success without installing or running anything). The `working_directory`/`commands`
+  inputs let a monorepo call the workflow once per package (see [DaVinciBot/packages](https://github.com/DaVinciBot/packages)).
 - `.github/workflows/container.yml`: build and publish application containers. Nothing is published before the gates
   pass: `hadolint` runs on the Dockerfile, the image is then built with `load` (never `push`) and inspected locally by
-  `dive --ci`, `dockle` and Trivy — same path on a pull request and on a branch push. Only then, and only when `push` is
+  `dive --ci`, `dockle` and Trivy — same path on a pull request and on a branch. Only then, and only when `push` is
   true, a second build publishes to GHCR: every layer is served from the cache of the audited build, so the published
   image is the one that was inspected, and it carries the provenance and SBOM attestations the local build cannot
-  export. Inputs pin each tool and point at its config: `hadolint_version`/`hadolint_config`, `dive_version`/
-  `dive_config`, `dockle_version`/`dockle_exit_level`, `trivy_severity`, `trivy_cache_dir`, `buildx_cache_dir`. Layer
-  caching is local to the runner (`type=local` under `/home/gha-runner/buildx-cache/<owner>-<repo>`, `mode=max`), not
-  `type=gha`: on a self-hosted runner the layers stay on the box instead of round-tripping to GitHub's cache service. It
-  is enabled only when `runner.environment` is `self-hosted`; on a GitHub-hosted runner the directory would be created
-  empty and thrown away with the VM, so both builds run without cache.
-- `.github/workflows/deploy.yml`: deploy applications through Dokploy.
-- `.github/workflows/e2e.yml`: run Playwright end-to-end tests. Inputs: `pnpm_store_dir`, `playwright_install_deps`
-  (default `false`)
-  controls `playwright install --with-deps`; it is off because the runner shares its host with production and
-  `--with-deps` runs apt under sudo on that host at every run. Install the Playwright system libraries once on the host
-  instead — the browsers themselves persist in the runner cache between runs.
-- `.github/workflows/security-scan.yml`: run security scans — dependency review, Trivy on the filesystem, and `checkov`
-  on the Dockerfile and the workflows. The two Trivy passes of a job share one database: it is downloaded once, kept in
-  `trivy_cache_dir` on the self-hosted runner, and the gate pass skips the update. Inputs: `trivy_cache_dir`,
-  `checkov_version`, `checkov_config`.
+  export. BuildKit layers live in the GitHub cache (`type=gha`, `mode=max`, one scope per repository): the audited
+  build reads and writes it, the publish build reads it. GitHub lets a run read the entries of its own branch and of
+  the default branch (plus the base branch for a pull request). Tags: exactly `sha-<long commit>` and `<branch>` per
+  published commit. Inputs:
+  - `push`;
+  - `ignore_paths` (newline-separated globs, default `**/*.md`, `docs/**`, `.github/ISSUE_TEMPLATE/**`, `LICENSE`): on
+    a pull request or a branch push that only touches those files, the job still runs and reports success — a required
+    check never stays pending — but the build, scans and publication are skipped (`dorny/paths-filter`, git diff
+    against the pull request base or `github.event.before`). Empty disables the filter; other events always build. The
+    `built` output tells whether the image was built;
+  - each tool pinned and pointed at its config: `hadolint_version`/`hadolint_config`, `dive_version`/`dive_config`,
+    `dockle_version`/`dockle_exit_level`, `trivy_severity`.
+- `.github/workflows/deploy.yml`: ask the Watchtower HTTP API of the target host to pull the image tagged for an
+  environment (`prod` → `main`, otherwise the environment name, or an explicit `image_tag` such as `sha-<commit>` for a
+  rollback), then poll `health_url` until it answers 200.
+- `.github/workflows/e2e.yml`: run Playwright end-to-end tests. Browsers are installed with `--with-deps` (the VM is
+  thrown away after the job). Inputs: `pnpm_version`, `node_version_file`, `e2e_command`, and `env`: `KEY=value` lines
+  exported before the install, the build and the tests. Give it dummy values for every variable the app reads through
+  `$env/static/*` or `$env/dynamic/*` and its env validation, otherwise the preview server dies with `MissingEnvError`.
+  Never put a secret there: the values are written in the caller's workflow file. Tests that need a real Supabase
+  (sign-in, reads and writes) cannot pass against these values: skip them from the caller, for instance by tagging them
+  `@supabase` and passing `e2e_command: pnpm test:e2e --grep-invert @supabase`.
+- `.github/workflows/security-scan.yml`: run security scans — dependency review (pull requests only), Trivy on the
+  filesystem, and `checkov` on the Dockerfile and the workflows. The two Trivy passes of a job share one database,
+  cached by the action in the GitHub cache; the gate pass skips the update. Inputs: `fs_gate_severity`,
+  `dependency_review_severity`, `checkov_version`, `checkov_config`.
 - `.github/workflows/publish-npm.yml`: publish an npm package to GitHub Packages (npm.pkg.github.com). Idempotent, and
   cheaply so: the version in `package_dir/package.json` is checked against the registry right after the checkout, before
   pnpm is even installed, so a push that publishes nothing costs a checkout and one `npm view` instead of a full install
   and build. A `npm view` failure that is not a 404 fails the job rather than being read as "not published yet". Inputs:
   `package_dir`, `build_command` (empty also means no install: `pnpm publish` resolves the `workspace:` protocol from
-  the workspace manifests, not from `node_modules`), `install_filter`, `pnpm_version`, `node_version_file`,
-  `pnpm_store_dir`. No npm provenance: attestation is npmjs-only.
+  the workspace manifests, not from `node_modules`), `install_filter`, `pnpm_version`, `node_version_file`. No npm
+  provenance: attestation is npmjs-only.
 - `.github/workflows/release-changesets.yml`: open and keep up to date the "Version Packages" PR from the pending
   changesets. It does not publish anything — merging that PR is what triggers `publish-npm.yml` in the calling
   repository. The install skips lifecycle scripts — bumping versions and changelogs needs none. Inputs: `pnpm_version`,
-  `node_version_file`, `pnpm_store_dir`, `version_script`, `pr_title`, `commit_message`. The caller must grant
-  `contents: write` and `pull-requests: write`, since a reusable workflow can only narrow the caller's token.
-
-Two caches live on the self-hosted runner and are shared by every repository: the pnpm store (`pnpm_store_dir`, default
-`/home/gha-runner/pnpm-store`) and the Trivy vulnerability database (`trivy_cache_dir`, default
-`/home/gha-runner/trivy-cache`). Both hold content that is addressed by hash or expires on its own, so sharing them is
-what they are for, and on a self-hosted runner they make GitHub's cache service redundant — the workflows disable it
-there rather than round-tripping a tarball for something already on the disk. On a GitHub-hosted runner the directories
-would die with the VM, so the GitHub cache is used instead.
+  `node_version_file`, `version_script`, `pr_title`, `commit_message`. The caller must grant `contents: write` and
+  `pull-requests: write`, since a reusable workflow can only narrow the caller's token.
 
 Each application repository carries the container tooling configs at its root. They are read from the checkout, so a
 repository tunes its own thresholds without touching this repository:
@@ -72,43 +83,137 @@ repository tunes its own thresholds without touching this repository:
 | `.dockleignore`  | dockle   | waived CIS checkpoints                                 |
 | `.checkov.yaml`  | checkov  | frameworks, skipped paths, waived checks               |
 
-Required repository or organization setup:
+## Caller templates
+
+### Publish and deploy only when the CI passed
+
+One workflow file per application holds the quality gates, the image and the deployment, chained by `needs:`: the
+image is only built when the gates passed, and only deployed once it is published. A red CI therefore never ships an
+image. On a pull request the image is built and scanned, never published, and only once the gates passed. There is no
+`paths-ignore` at workflow level: every check reports, and `ci.yml` and `container.yml` skip their work themselves on
+doc-only changes; the deploy job only runs when a new image was published (`built` output). Concurrency is set per job:
+a newer push cancels the gates and the image build of an older one, never a deployment in progress.
+
+```yaml
+name: CI
+
+on:
+  push:
+    branches: [dev, staging, main]
+  pull_request:
+    branches: [dev, staging, main]
+
+permissions:
+  contents: read
+
+# No workflow-level concurrency: it would also cancel a deployment in progress.
+# The gates and the image build can be cancelled, the deployment never.
+jobs:
+  quality:
+    name: Quality
+    concurrency:
+      group: ${{ github.workflow }}-${{ github.ref }}-quality
+      cancel-in-progress: true
+    uses: DaVinciBot/shared-workflows/.github/workflows/ci.yml@v8.0.0
+    secrets: inherit
+
+  container:
+    name: Container
+    needs: quality
+    concurrency:
+      group: ${{ github.workflow }}-${{ github.ref }}-container
+      cancel-in-progress: true
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+    uses: DaVinciBot/shared-workflows/.github/workflows/container.yml@v8.0.0
+    with:
+      push: ${{ github.event_name == 'push' }}
+    secrets: inherit
+
+  deploy-dev:
+    name: Deploy Dev
+    if: github.event_name == 'push' && github.ref == 'refs/heads/dev' && needs.container.outputs.built == 'true'
+    needs: container
+    # Same group as the manual Deploy workflow for this environment.
+    concurrency:
+      group: Deploy-dev
+      cancel-in-progress: false
+    uses: DaVinciBot/shared-workflows/.github/workflows/deploy.yml@v8.0.0
+    with:
+      environment: dev
+      health_url: https://<app>.dev.davincibot.fr/health
+    secrets: inherit
+```
+
+The checks then read `Quality / Quality gates`, `Container / Container Image` and `Deploy Dev / Deploy dev`. The manual
+`Deploy` workflow (`workflow_dispatch`, staging and prod, optional `image_tag` for a rollback) stays a separate file.
+
+### Security scan
+
+Run it where it brings something: on pull requests (dependency review), on `main`, and weekly for new CVEs.
+
+```yaml
+on:
+  pull_request:
+    branches: [dev, staging, main]
+  push:
+    branches: [main]
+  schedule:
+    - cron: '20 4 * * 1'
+  workflow_dispatch:
+```
+
+### E2E
+
+```yaml
+jobs:
+  e2e:
+    uses: DaVinciBot/shared-workflows/.github/workflows/e2e.yml@v8.0.0
+    secrets: inherit
+    with:
+      env: |
+        PUBLIC_SUPABASE_URL=https://example.supabase.co
+        PUBLIC_SUPABASE_ANON_KEY=dummy
+```
+
+## Migrating from v7
+
+v8.0.0 runs every job on GitHub-hosted runners, with GitHub's caches, and changes some inputs. In each caller:
+
+1. Bump every `DaVinciBot/shared-workflows/...@v7.x.y` to `@v8.0.0`.
+2. Remove the inputs that no longer exist — a caller still passing one fails at startup:
+   `runner` (every workflow), `pnpm_store_dir` (`ci`, `e2e`, `publish-npm`, `release-changesets`), `buildx_cache_dir`
+   and `trivy_cache_dir` (`container`), `trivy_cache_dir` (`security-scan`), `playwright_install_deps` (`e2e`, the
+   system libraries are now always installed).
+3. Point any `runs-on` that still targets the former organisation runner at `ubuntu-latest`, and drop its label from
+   `.github/actionlint.yaml` (delete the file if that was all it held).
+4. `ci.yml` now runs one job named `Quality gates` instead of one job per gate (`Typecheck`, `Lint`, `Unit Tests`,
+   `Build`): update the required status checks of the branch rules accordingly.
+5. Merge `CI`, `Container` and its `deploy-dev` job into [one workflow file](#publish-and-deploy-only-when-the-ci-passed)
+   chained by `needs:`, delete the separate `container.yml`, drop the workflow-level `paths-ignore` and `concurrency`
+   (set it per job, with `cancel-in-progress: false` on the deploy job), and trigger only on `dev`, `staging` and
+   `main` (no more `push: tags`, `master`, `release/**` or `hotfix/**`).
+6. Set the security scan triggers to the [recommended ones](#security-scan).
+7. Pass dummy values to `e2e.yml` through `env`, and skip the tests that need a real Supabase.
+8. `container.yml` no longer asks for `security-events: write` (it never uploaded SARIF); the caller may drop it.
+
+## Required setup
 
 - Allow application repositories to use reusable workflows from `DaVinciBot/shared-workflows`.
-- Create and maintain version tags such as `v7.2.0` after changes are reviewed.
+- Create and maintain version tags such as `v8.0.0` after changes are reviewed.
 - Grant GitHub Actions `packages: write` for workflows that publish to GHCR.
-- Grant GitHub Actions `id-token: write` for workflows that create keyless Cosign and npm signatures.
+- Grant GitHub Actions `id-token: write` for workflows that create keyless Cosign signatures.
 - Configure deployment environments `dev`, `staging`, and `prod` in application repositories, with a required reviewer
   on `prod`.
-- Configure repository secrets (shared across environments):
-    - `DOKPLOY_URL`
-    - `DOKPLOY_API_KEY`
-    - `GHCR_TOKEN` (PAT with `read:packages`, used by Dokploy to pull from GHCR)
-- Configure the organization secret `PACKAGES_READ_TOKEN` (PAT with
-  `read:packages` from a bot account): used by `ci.yml`/`e2e.yml` installs and mounted as a Docker build secret by
-  `container.yml` so builds can install the private `@davincibot/*` packages from GitHub Packages. `container.yml`
-  treats it as required.
-- Configure environment secrets (one per environment: `dev`, `staging`, `prod`):
-    - `DOKPLOY_APP_ID`
-
-## Self-hosted runner
-
-Every workflow takes a `runner` input — a JSON array of labels, defaulting to `'["self-hosted", "helsinki"]'` — and
-resolves it with `runs-on: ${{ fromJSON(inputs.runner) }}`. Callers leave it alone and land on the single persistent
-organisation runner, co-located with production, so one job runs at a time and the whole file set is written for that.
-Pass `runner: '["ubuntu-latest"]'` from a caller for the rare job that really needs a GitHub-hosted VM. Consequences
-worth keeping in mind:
-
-- The runner is **not** a GitHub-hosted image. Node and pnpm are set up explicitly by the workflows that need them; do
-  not add a step that assumes the toolchain a GitHub-hosted image would have preinstalled.
-- `/home/gha-runner/buildx-cache` is **not** touched by the host's daily `docker system prune`. `container.yml` keeps it
-  bounded by writing each build to `<dir>-new` and swapping it in, so a repository holds one generation of layers rather
-  than accumulating all of them. If the directory still grows past what the box can spare, move that repository to a
-  registry cache (`type=registry` against a `:buildcache` tag on GHCR) rather than adding a prune step here.
-- The per-repository subdirectory exists because a second runner on the same host writing the same local cache
-  concurrently can corrupt it. Adding a runner means either keeping one cache root per runner or moving to a registry
-  cache.
-- `.github/actionlint.yaml` declares the `helsinki` label; without it actionlint rejects every `runs-on`.
+- Configure the secrets `WATCHTOWER_URL` and `WATCHTOWER_TOKEN` read by `deploy.yml` (per repository or per
+  environment, depending on the host that runs the environment).
+- Configure the organization secret `PACKAGES_READ_TOKEN` (PAT with `read:packages` from a bot account): used by
+  `ci.yml`/`e2e.yml` installs and mounted as a Docker build secret by `container.yml` so builds can install the private
+  `@davincibot/*` packages from GitHub Packages. `container.yml` treats it as required.
+- The GitHub cache is limited to 10 GB per repository; the BuildKit cache (`mode=max`) is the biggest user. GitHub
+  evicts the least recently used entries past that limit.
 
 ## Packages
 
